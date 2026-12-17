@@ -1,3 +1,6 @@
 .venv/
 .env
 data/
+outputs/
+__pycache__/
+*.pyc

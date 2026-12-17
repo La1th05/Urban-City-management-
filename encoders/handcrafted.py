@@ -1,148 +1,116 @@
 """
-probe.py  --  linear probe on frozen embeddings, with two baselines.
+handcrafted.py  --  64 fixed, non-learned image features per tile (ablation baseline).
 
-    python -m encoders.probe --ckpt outputs/mae/encoder.pt
+    handcrafted_features(x) : [B, 3, 64, 64] raw RGB in [0, 1]  ->  [B, 64]
 
-Compares four 'encoders' on the same EuroSAT train/val split:
-    ssl      the pretrained MAE encoder (frozen)
-    random   the same architecture, randomly initialised, never trained
-    color    per-channel mean and std of the tile (6 numbers, no learning)
-    handcrafted  64 fixed image features (colour, vegetation index, gradients, FFT, ...)
-For each: a linear classifier is trained on train embeddings only and scored on val.
-Reports overall accuracy, accuracy per EuroSAT class, accuracy after grouping the
-10 classes into the 5 zoning-style groups, and the biggest confusions (SSL only).
-Labels are used only here, never during MAE pretraining.
+Input must be RAW pixel values in [0, 1], not the normalised tensors the data
+loader returns (undo the normalisation first: x * std + mean).
+
+Feature groups (64 in total):
+    20  per-channel mean, std, p10, p50, p90 (15) + the same five for gray (5)
+     3  excess-green vegetation index 2g - r - b: mean, std, fraction > 0
+     2  water-like index b - (r + g) / 2: mean, std
+     4  Sobel gradient magnitude: mean, std, p90, fraction above a threshold
+     8  gradient orientation histogram (magnitude weighted, unsigned)
+     1  Laplacian variance
+     8  radial FFT energy fractions (coarse to fine texture)
+     6  8x8 block heterogeneity: std of block means (3), mean of block stds (3)
+     4  mean gray of the four quadrants
+     3  channel correlations (r-g, g-b, r-b)
+     3  per-channel skewness
+     2  mean |gx|, mean |gy|
+Used as the 'handcrafted features' encoder in the SSL vs random-init vs handcrafted ablation.
 """
 from __future__ import annotations
 
-import argparse
-import json
-from pathlib import Path
+import math
 
-import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
 
-from encoders.datapipeline import get_dataloaders
-from encoders.handcrafted import handcrafted_features
-from encoders.mae import Encoder
+N_FEATURES = 64
 
-# EuroSAT class -> zoning-style group (same simplification as the city mapping)
-GROUP_OF = {
-    "AnnualCrop": "green", "Forest": "green", "HerbaceousVegetation": "green",
-    "Pasture": "green", "PermanentCrop": "green", "Industrial": "industrial",
-    "Residential": "residential", "Highway": "mixed", "River": "water", "SeaLake": "water",
-}
+_SOBEL_X = torch.tensor([[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]]).view(1, 1, 3, 3)
+_SOBEL_Y = _SOBEL_X.transpose(2, 3).contiguous()
+_LAPLACE = torch.tensor([[0., 1., 0.], [1., -4., 1.], [0., 1., 0.]]).view(1, 1, 3, 3)
+
+
+def _radial_onehot(size: int, n_bins: int, device) -> torch.Tensor:
+    """[size*size, n_bins] one-hot of each frequency's radial bin (0 to 0.5 cycles/pixel)."""
+    f = torch.fft.fftfreq(size, device=device)
+    r = torch.sqrt(f[:, None] ** 2 + f[None, :] ** 2)
+    idx = (r / 0.5 * n_bins).long().clamp(0, n_bins - 1).reshape(-1)
+    return F.one_hot(idx, n_bins).float()
 
 
 @torch.no_grad()
-def extract(fn, dl, device):
-    feats, labels = [], []
-    for x, y in dl:
-        feats.append(fn(x.to(device)).float().cpu())
-        labels.append(y)
-    return torch.cat(feats), torch.cat(labels)
+def handcrafted_features(x: torch.Tensor) -> torch.Tensor:
+    assert x.ndim == 4 and x.shape[1] == 3 and x.shape[2] == x.shape[3], "expected [B, 3, S, S]"
+    x = x.float()
+    B, _, S, _ = x.shape
+    assert S % 8 == 0
+    dev = x.device
+    r, g, b = x[:, 0], x[:, 1], x[:, 2]
+    gray = 0.299 * r + 0.587 * g + 0.114 * b          # [B, S, S]
+    flat = x.reshape(B, 3, -1)                         # [B, 3, N]
+    gflat = gray.reshape(B, -1)                        # [B, N]
+    qs = torch.tensor([0.1, 0.5, 0.9], device=dev)
+    feats = []
 
+    def add(t: torch.Tensor):
+        feats.append(t.reshape(B, -1))
 
-def fit_predict(ftr, ytr, fva, n_classes, steps=500, lr=1e-2, wd=1e-4):
-    """Train a linear layer on standardised train features; return val predictions."""
-    mu, sd = ftr.mean(0), ftr.std(0) + 1e-6
-    ftr, fva = (ftr - mu) / sd, (fva - mu) / sd
-    torch.manual_seed(0)
-    lin = nn.Linear(ftr.shape[1], n_classes)
-    opt = torch.optim.AdamW(lin.parameters(), lr=lr, weight_decay=wd)
-    for _ in range(steps):
-        opt.zero_grad()
-        F.cross_entropy(lin(ftr), ytr).backward()
-        opt.step()
-    with torch.no_grad():
-        return lin(fva).argmax(1)
+    # per-channel and gray intensity statistics (20)
+    q = torch.quantile(flat, qs, dim=-1)               # [3, B, 3]
+    add(flat.mean(-1)); add(flat.std(-1)); add(q[0]); add(q[1]); add(q[2])
+    qg = torch.quantile(gflat, qs, dim=-1)             # [3, B]
+    add(gflat.mean(-1)); add(gflat.std(-1)); add(qg[0]); add(qg[1]); add(qg[2])
 
+    # vegetation and water-like indices (5)
+    exg = (2 * g - r - b).reshape(B, -1)
+    add(exg.mean(-1)); add(exg.std(-1)); add((exg > 0).float().mean(-1))
+    wi = (b - 0.5 * (r + g)).reshape(B, -1)
+    add(wi.mean(-1)); add(wi.std(-1))
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", type=str, default="outputs/mae/encoder.pt")
-    ap.add_argument("--seed", type=int, default=0)
-    args = ap.parse_args()
+    # gradients (4 + 8 + 2) and Laplacian (1)
+    g4 = gray.unsqueeze(1)
+    gx = F.conv2d(g4, _SOBEL_X.to(dev))[:, 0]          # [B, S-2, S-2]
+    gy = F.conv2d(g4, _SOBEL_Y.to(dev))[:, 0]
+    mag = torch.sqrt(gx ** 2 + gy ** 2 + 1e-12).reshape(B, -1)
+    add(mag.mean(-1)); add(mag.std(-1)); add(torch.quantile(mag, 0.9, dim=-1))
+    add((mag > 0.05).float().mean(-1))
+    ang = torch.atan2(gy, gx).reshape(B, -1) % math.pi            # unsigned orientation in [0, pi)
+    bins = (ang / math.pi * 8).long().clamp(0, 7)
+    hist = (F.one_hot(bins, 8).float() * mag.unsqueeze(-1)).sum(1)  # [B, 8]
+    add(hist / (hist.sum(1, keepdim=True) + 1e-6))
+    lap = F.conv2d(g4, _LAPLACE.to(dev))[:, 0].reshape(B, -1)
+    add(lap.var(-1))
+    add(gx.abs().reshape(B, -1).mean(-1)); add(gy.abs().reshape(B, -1).mean(-1))
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    ck = torch.load(args.ckpt, map_location="cpu")
-    cfg = ck["config"]
+    # radial FFT energy (8)
+    g0 = gray - gray.mean(dim=(1, 2), keepdim=True)
+    power = torch.fft.fft2(g0).abs() ** 2
+    pf = power.reshape(B, -1) @ _radial_onehot(S, 8, dev)         # [B, 8]
+    add(pf / (pf.sum(1, keepdim=True) + 1e-9))
 
-    train_dl, val_dl, info = get_dataloaders(source="eurosat", batch_size=512,
-                                             seed=args.seed, num_workers=0)
-    if not (np.allclose(info["mean"], ck["norm"]["mean"], atol=1e-5)
-            and np.allclose(info["std"], ck["norm"]["std"], atol=1e-5)):
-        print("WARNING: normalisation stats differ from the ones used in pretraining")
+    # block heterogeneity (6)
+    blk = S // 8
+    xb = x.reshape(B, 3, 8, blk, 8, blk)
+    add(xb.mean(dim=(3, 5)).reshape(B, 3, -1).std(-1))
+    add(xb.std(dim=(3, 5)).reshape(B, 3, -1).mean(-1))
 
-    train_dl.dataset.augment = False  # no random flips when extracting features
-    tr_dl = DataLoader(train_dl.dataset, batch_size=512, shuffle=False)
-    names = list(info["class_names"])
-    n_classes = len(names)
+    # quadrants (4)
+    h = S // 2
+    for sl in (gray[:, :h, :h], gray[:, :h, h:], gray[:, h:, :h], gray[:, h:, h:]):
+        add(sl.mean(dim=(1, 2)))
 
-    def build(trained: bool):
-        torch.manual_seed(args.seed)
-        enc = Encoder(img_size=cfg["img_size"], patch=cfg["patch"], in_ch=cfg["in_ch"],
-                      dim=cfg["dim"], depth=cfg["depth"], heads=cfg["heads"])
-        if trained:
-            enc.load_state_dict(ck["encoder"])
-        return enc.to(device).eval()
+    # channel correlations (3) and skewness (3)
+    xc = flat - flat.mean(-1, keepdim=True)
+    z = xc / (xc.std(-1, keepdim=True) + 1e-6)
+    for a, c in ((0, 1), (1, 2), (0, 2)):
+        add((z[:, a] * z[:, c]).mean(-1))
+    add((z ** 3).mean(-1))
 
-    ssl_enc, rand_enc = build(True), build(False)
-    mean_t = torch.tensor(info["mean"], dtype=torch.float32, device=device).view(1, 3, 1, 1)
-    std_t = torch.tensor(info["std"], dtype=torch.float32, device=device).view(1, 3, 1, 1)
-    extractors = {
-        "ssl": ssl_enc.embed,
-        "random": rand_enc.embed,
-        "color": lambda x: torch.cat([x.mean(dim=(2, 3)), x.std(dim=(2, 3))], dim=1),
-        # handcrafted features need raw [0, 1] pixels, so undo the normalisation first
-        "handcrafted": lambda x: handcrafted_features(x * std_t + mean_t),
-    }
-
-    group_names = sorted(set(GROUP_OF.values()))
-    group_idx = np.array([group_names.index(GROUP_OF[n]) for n in names])
-
-    results, preds = {}, {}
-    for key, fn in extractors.items():
-        ftr, ytr = extract(fn, tr_dl, device)
-        fva, yva = extract(fn, val_dl, device)
-        pred = fit_predict(ftr, ytr, fva, n_classes)
-        y, p = yva.numpy(), pred.numpy()
-        per_class = {names[c]: float((p[y == c] == c).mean()) for c in range(n_classes)}
-        results[key] = {
-            "overall_acc": float((p == y).mean()),
-            "group_acc": float((group_idx[p] == group_idx[y]).mean()),
-            "per_class_acc": per_class,
-            "feature_dim": int(ftr.shape[1]),
-        }
-        preds[key] = (y, p)
-
-    print(f"\nval images: {len(preds['ssl'][0])} | classes: {n_classes}\n")
-    print(f"{'features':<13}{'dim':>5}{'overall':>10}{'5 groups':>10}")
-    for key, r in results.items():
-        print(f"{key:<13}{r['feature_dim']:>5}{r['overall_acc']:>10.3f}{r['group_acc']:>10.3f}")
-
-    print("\nper-class accuracy")
-    print(f"{'class':<22}" + "".join(f"{k:>13}" for k in extractors))
-    for n in names:
-        print(f"{n:<22}" + "".join(f"{results[k]['per_class_acc'][n]:>13.3f}" for k in extractors))
-
-    y, p = preds["ssl"]
-    cm = np.zeros((n_classes, n_classes), dtype=int)
-    np.add.at(cm, (y, p), 1)
-    off = [(cm[i, j], names[i], names[j]) for i in range(n_classes) for j in range(n_classes) if i != j]
-    print("\nlargest SSL confusions (true -> predicted, count)")
-    for cnt, t, q in sorted(off, reverse=True)[:6]:
-        print(f"  {t} -> {q}: {cnt}")
-
-    out = Path(args.ckpt).parent / "probe_results.json"
-    out.write_text(json.dumps(results, indent=2))
-    np.savetxt(Path(args.ckpt).parent / "probe_confusion_ssl.csv", cm, fmt="%d", delimiter=",",
-               header=",".join(names), comments="")
-    print(f"\nsaved {out}")
-
-
-if __name__ == "__main__":
-    main()
+    out = torch.cat(feats, dim=1)
+    assert out.shape[1] == N_FEATURES, f"expected {N_FEATURES} features, got {out.shape[1]}"
+    return torch.nan_to_num(out)

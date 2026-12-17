@@ -91,7 +91,7 @@ def get_dataloaders(source: str = "eurosat", root: str = "data/eurosat",
                     num_workers: int = 2, stats_path: str =None):
     
     stats_path = stats_path or f"data/norm_stats_{source}.json"
-    torch.manual_seed(seed=0)
+    torch.manual_seed(seed)
     if source == "eurosat":
         images, labels = load_eurosat_arrays(root)
         assert images.min()>=0 and images.max() <= 1.0, "images must be in [0, 1] before normalization"
