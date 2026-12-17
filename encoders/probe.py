@@ -3,10 +3,11 @@ probe.py  --  linear probe on frozen embeddings, with two baselines.
 
     python -m encoders.probe --ckpt outputs/mae/encoder.pt
 
-Compares three 'encoders' on the same EuroSAT train/val split:
+Compares four 'encoders' on the same EuroSAT train/val split:
     ssl      the pretrained MAE encoder (frozen)
     random   the same architecture, randomly initialised, never trained
     color    per-channel mean and std of the tile (6 numbers, no learning)
+    handcrafted  64 fixed image features (colour, vegetation index, gradients, FFT, ...)
 For each: a linear classifier is trained on train embeddings only and scored on val.
 Reports overall accuracy, accuracy per EuroSAT class, accuracy after grouping the
 10 classes into the 5 zoning-style groups, and the biggest confusions (SSL only).
@@ -25,6 +26,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from encoders.datapipeline import get_dataloaders
+from encoders.handcrafted import handcrafted_features
 from encoders.mae import Encoder
 
 # EuroSAT class -> zoning-style group (same simplification as the city mapping)
@@ -89,10 +91,14 @@ def main():
         return enc.to(device).eval()
 
     ssl_enc, rand_enc = build(True), build(False)
+    mean_t = torch.tensor(info["mean"], dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    std_t = torch.tensor(info["std"], dtype=torch.float32, device=device).view(1, 3, 1, 1)
     extractors = {
         "ssl": ssl_enc.embed,
         "random": rand_enc.embed,
         "color": lambda x: torch.cat([x.mean(dim=(2, 3)), x.std(dim=(2, 3))], dim=1),
+        # handcrafted features need raw [0, 1] pixels, so undo the normalisation first
+        "handcrafted": lambda x: handcrafted_features(x * std_t + mean_t),
     }
 
     group_names = sorted(set(GROUP_OF.values()))
@@ -114,14 +120,14 @@ def main():
         preds[key] = (y, p)
 
     print(f"\nval images: {len(preds['ssl'][0])} | classes: {n_classes}\n")
-    print(f"{'features':<10}{'dim':>5}{'overall':>10}{'5 groups':>10}")
+    print(f"{'features':<13}{'dim':>5}{'overall':>10}{'5 groups':>10}")
     for key, r in results.items():
-        print(f"{key:<10}{r['feature_dim']:>5}{r['overall_acc']:>10.3f}{r['group_acc']:>10.3f}")
+        print(f"{key:<13}{r['feature_dim']:>5}{r['overall_acc']:>10.3f}{r['group_acc']:>10.3f}")
 
     print("\nper-class accuracy")
-    print(f"{'class':<22}{'ssl':>8}{'random':>8}{'color':>8}")
+    print(f"{'class':<22}" + "".join(f"{k:>13}" for k in extractors))
     for n in names:
-        print(f"{n:<22}" + "".join(f"{results[k]['per_class_acc'][n]:>8.3f}" for k in extractors))
+        print(f"{n:<22}" + "".join(f"{results[k]['per_class_acc'][n]:>13.3f}" for k in extractors))
 
     y, p = preds["ssl"]
     cm = np.zeros((n_classes, n_classes), dtype=int)

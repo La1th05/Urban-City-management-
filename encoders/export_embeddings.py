@@ -5,11 +5,14 @@ export_embeddings.py  --  write the real [H, W, D] float32 embeddings (shared co
 
 Default: builds a city from real EuroSAT patches (known land use, commercial uses the
 Industrial proxy), encodes every cell with the frozen MAE encoder, and writes
-    data/embeddings.npy        [20, 20, 64] float32, cell (i, j) = row i, column j
-    data/city_seed0.npz        land_use [20, 20] int64 and water [20, 20] bool for that city
+    data/embeddings_city{N}.npy   [20, 20, 64] float32, cell (i, j) = row i, column j
+    data/city_seed{N}.npz         land_use [20, 20] int64 and water [20, 20] bool for that city
+    data/embeddings.npy           copy of city 0 (the contract path), written only for --city-seed 0
+An environment that resets with seed N must load the SAME city's files (the embeddings are
+only valid for the map they were computed from).
 
 Other options:
-    --variant random   untrained encoder (the random-init ablation baseline) -> data/embeddings_random.npy
+    --variant random   untrained encoder (the random-init ablation baseline) -> data/embeddings_random_s{seed}_city{N}.npy
     --city synthetic   synthetic tiles instead of EuroSAT patches -> *_synthetic.npy
                        (synthetic tiles are outside the EuroSAT training distribution; plumbing only)
 
@@ -98,10 +101,15 @@ def main():
     # ---- save ----
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    name = "embeddings.npy" if args.variant == "ssl" else f"embeddings_random_s{args.seed}.npy"
-    if args.city == "synthetic":
-        name = name.replace(".npy", "_synthetic.npy")
+    tag = f"city{args.city_seed}" + ("_synthetic" if args.city == "synthetic" else "")
+    if args.variant == "ssl":
+        name = f"embeddings_{tag}.npy"
+    else:
+        name = f"embeddings_random_s{args.seed}_{tag}.npy"
     np.save(out / name, emb)
+    # contract path: data/embeddings.npy = pretrained encoder on the composed city with seed 0
+    if args.variant == "ssl" and args.city == "composed" and args.city_seed == 0:
+        np.save(out / "embeddings.npy", emb)
     np.savez(out / f"city_seed{args.city_seed}.npz", land_use=land, water=water)
 
     within, between = cluster_check(emb, land, water)
