@@ -9,6 +9,13 @@ import numpy as np
 from common import get_settings
 
 
+def _land_use_count() -> int:
+    """C counts image channels. Zoning IDs index LAND_USE."""
+    raw = get_settings()
+    names = raw["LAND_USE"] if isinstance(raw, dict) else raw.LAND_USE
+    return len(names)
+
+
 def load_core_settings() -> dict[str, int]:
     """Read H, W, T, C, D from common.get_settings() without hardcoding."""
     raw = get_settings()
@@ -34,7 +41,7 @@ class Stage34Config:
 class StandInCityState:
     """Stand-in matching Shared Contract Section 6 field names, shapes, and dtypes."""
 
-    land_use: np.ndarray          # [H, W] int64 in 0..C-1
+    land_use: np.ndarray          # [H, W] int64 indexing LAND_USE
     water: np.ndarray             # [H, W] bool
     population: np.ndarray        # [H, W] float32
     jobs: np.ndarray              # [H, W] float32
@@ -65,7 +72,7 @@ class StandInCityState:
 
     def validate(self) -> None:
         cfg = load_core_settings()
-        h, w, c = cfg["H"], cfg["W"], cfg["C"]
+        h, w, c = cfg["H"], cfg["W"], _land_use_count()
         n_cells = h * w
         num_edges = self.edge_index.shape[1]
 
@@ -92,7 +99,7 @@ class StandInSimulator:
 
     def make_dummy_city(self, seed: int) -> StandInCityState:
         rng = np.random.default_rng(seed)
-        h, w, c = self.settings["H"], self.settings["W"], self.settings["C"]
+        h, w, c = self.settings["H"], self.settings["W"], _land_use_count()
         n_cells = h * w
 
         land_use = rng.integers(0, c, size=(h, w), dtype=np.int64)
