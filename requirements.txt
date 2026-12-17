@@ -3,3 +3,4 @@ pydantic
 pydantic-settings
 gymnasium
 matplotlib
+PySide6
