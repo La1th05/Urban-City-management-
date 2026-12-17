@@ -120,7 +120,7 @@ def train(city, stage, arch, seed, epochs, root):
         seed=seed,
     )
     meta = dict(
-        stage=stage, policy=arch, data_label="synthetic", **asdict(city.cfg), **params
+        stage=stage, policy=arch, data_label=city.cfg.data_label, **asdict(city.cfg), **params
     )
     ck = latest_checkpoint(run, meta)
     if ck is not None:
@@ -184,7 +184,7 @@ def run(cfg, root, epochs=8, seeds=3):
                         policy=p,
                         seed=seed,
                         reward=play(env, p, seed),
-                        data_label="synthetic",
+                        data_label=cfg.data_label,
                         **asdict(cfg),
                     )
                 )
@@ -212,13 +212,13 @@ def run(cfg, root, epochs=8, seeds=3):
                         policy=arch,
                         seed=seed,
                         reward=history[-1]["reward"],
-                        data_label="synthetic",
+                        data_label=cfg.data_label,
                         **asdict(cfg),
                     )
                 )
                 save(root / "scores.csv", rows)
         ax.set(
-            title=stage.title() + " | synthetic proxy",
+            title=f"{stage.title()} | {cfg.embedding_source} | synthetic rewards",
             xlabel="Training steps",
             ylabel="Evaluation return",
         )
@@ -235,7 +235,7 @@ def run(cfg, root, epochs=8, seeds=3):
                 n=len(v),
                 mean=np.mean(v),
                 std=np.std(v),
-                data_label="synthetic",
+                data_label=cfg.data_label,
             )
         )
     save(root / "summary.csv", summary)

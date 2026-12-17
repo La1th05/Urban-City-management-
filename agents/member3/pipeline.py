@@ -65,7 +65,7 @@ def pipeline(root):
                 transit_after_zoning=tr,
                 budget=s.budget,
                 routes=int(t.unwrapped.built.sum()),
-                data_label="synthetic",
+                data_label=city.cfg.data_label,
             )
         )
     if not out:

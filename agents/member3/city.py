@@ -21,6 +21,11 @@ class Config:
     map_path: str = ""
     data_dir: str = "data"
 
+    @property
+    def data_label(self):
+        # Image patches come from EuroSAT. Rewards always use the synthetic proxy.
+        return "synthetic" if self.embedding_source == "none" else "composed"
+
 
 @dataclass
 class CityState:
@@ -86,23 +91,25 @@ class City:
         self.infra = infra.reshape(h * w, -1)
         emb = np.zeros((h, w, d), "f")
         source = config.embedding_source
-        if source == "handcrafted":
-            spatial = np.stack(
-                [x * y, x * x, y * y, np.hypot(x, y), access * road, access * coast],
-                axis=-1,
-            )
-            emb[..., : min(d, 6)] = spatial[..., : min(d, 6)]
-        elif source in ("real", "random"):
+        if source in ("real", "random", "handcrafted"):
             if config.map_path:
                 raise ValueError("EuroSAT city exports do not correspond to app maps")
             root = Path(config.data_dir)
-            tag = "" if source == "real" else f"random_s{config.encoder_seed}_"
+            tag = {
+                "real": "",
+                "random": f"random_s{config.encoder_seed}_",
+                "handcrafted": "handcrafted_",
+            }[source]
             path = root / f"embeddings_{tag}city{n}.npy"
             if n == 0 and source == "real" and not path.exists():
                 path = root / "embeddings.npy"
-            with np.load(root / f"city_seed{n}.npz") as meta:
+            with np.load(root / f"city_seed{n}.npz", allow_pickle=False) as meta:
                 if not np.array_equal(meta["water"], self.water):
                     raise ValueError("City seed / water mismatch")
+                if "land_use" in meta:
+                    land, _ = make_land_use_map(h, w, seed=n)
+                    if not np.array_equal(meta["land_use"], land):
+                        raise ValueError("City seed / land use mismatch")
             emb = get_embeddings(str(path))
         elif source != "none":
             raise ValueError(source)

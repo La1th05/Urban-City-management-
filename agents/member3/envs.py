@@ -25,7 +25,7 @@ class ZoningEnv(BaseZoning):
         self._land_use = np.full(self._water.shape, -1, np.int64)
         self._position = 0
         self._done = False
-        return self._observe(), {"data_label": "synthetic"}
+        return self._observe(), {"data_label": self.city.cfg.data_label}
 
     def step(self, action):
         valid(self, action)
@@ -45,7 +45,7 @@ class ZoningEnv(BaseZoning):
         self._position += 1
         self._done = self._position == len(self._active_cells)
         info = dict(
-            reward_terms=terms, assigned_cell=divmod(i, self.w), data_label="synthetic"
+            reward_terms=terms, assigned_cell=divmod(i, self.w), data_label=self.city.cfg.data_label
         )
         return self._observe(), sum(terms.values()), self._done, False, info
 
@@ -94,7 +94,7 @@ class TransitEnv(gym.Env):
         self.covered = np.zeros(self.city.water.size, bool)
         self.steps = 0
         self._done = False
-        return self._observe(), {"data_label": "synthetic"}
+        return self._observe(), {"data_label": self.city.cfg.data_label}
 
     def action_masks(self):
         return (
@@ -126,7 +126,7 @@ class TransitEnv(gym.Env):
             end,
             limit,
             dict(
-                reward_terms=terms, selected_action=int(action), data_label="synthetic"
+                reward_terms=terms, selected_action=int(action), data_label=self.city.cfg.data_label
             ),
         )
 

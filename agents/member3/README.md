@@ -1,27 +1,18 @@
-# Member 3 | zoning and transit
+# Zoning and transit
 
-Run these from the repository root on feature/mustafa-zoning-transit with the team's populated .env. The original day-one scripts still use placeholder rewards. Use this package for the scored environments.
+See [the measured results](RESULTS.md). Run from the integrated repository root with Python 3.13, a full Git history and the team settings in .env. Copy .env.example only if .env is missing.
 
     python -m pip install -r agents/member3/requirements.txt
-    python -m agents.member3.check
-    python -m agents.member3.learn
-    python -m agents.member3.pipeline
+    python -m unittest agents.member3.check agents.member3.test_checkpoints agents.member3.test_ablation
+    python -m agents.member3.ablation
 
-The learning command runs both architectures on both stages, seeds 0–2, eight rollout updates each. Baselines use seeds 0–4. The same synthetic city (seed 0) is held fixed. These are in-sample sanity tests. Rule and shortest-path policies are deterministic. Scores are episode totals, comparable within a stage. The transit training plan is the rule plan. Integrated scores use the learned plan at inference only.
+The last command starts or resumes 48 CPU training runs. It reads the frozen encoder from Git revision b5e85a4, downloads EuroSAT RGB if needed and saves features, checkpoints and timestamped reports under outputs/member3/encoder_study. Use a clean checkout. Choose a new --work-dir after changing code or inputs. Only resume trusted local checkpoints. Do not commit generated files.
 
-Outputs under outputs/member3 include summary.csv, scores.csv, curves.png, run-specific learning.csv and step-*.zip checkpoints, integrated.csv and handoff files. Never commit outputs or data. Only load your own trusted SB3 checkpoints. To continue, run learn with --epochs 12 (total target) then pipeline again. Checkpoints retain weights, optimizer, step count and history. A resumed rollout restarts at reset and can differ from an uninterrupted run. Select a fresh --out for new inputs. Pass that directory to pipeline too.
+To check a completed study without training, replace STAMP with the report directory name.
 
-## Windows save recovery
+    python -m agents.member3.audit outputs/member3/encoder_study/report/STAMP --data-dir outputs/member3/encoder_study/data --replay outputs/member3/encoder_study/runs
 
-Each update creates a separate ZIP. Resume uses the largest verified step count including legacy latest.zip and next.zip files. Invalid ZIPs trigger a warning and are skipped. Existing checkpoints are preserved. Keep checkpoints from trusted local runs only. Close any open report in Excel before restarting. Use the commands above to resume. Do not reinstall the original ZIP over the patched files.
-
-## Inputs
-
-- Default --embedding-source none uses infrastructure and zero embeddings. No noise stub is used for training.
-- --embedding-source handcrafted adds local spatial and road interaction features. This is a local baseline, separate from the team's image encoder.
-- --embedding-source real consumes data/embeddings_city0.npy or data/embeddings.npy and data/city_seed0.npz. The random setting consumes data/embeddings_random_s0_city0.npy plus that same metadata. Adjust --encoder-seed and --city-seed as appropriate. Verify export provenance yourself. The checks enforce shape, dtype, finite values and a matching water mask. No source is assumed to encode the desired zoning decisions.
-- --map-path expects an NPZ produced by the main branch map adapter with water, street, outside. Outside is blocked. Street informs accessibility. The walking graph is synthetic, not the app street graph. Do not pair this with EuroSAT city exports.
-- To try other inputs use e.g. python -m agents.member3.learn --embedding-source handcrafted --out outputs/m3_hand. Config also exposes --k, --budget and --data-dir. The default k is 8. Small or disconnected maps can require fewer corridors.
+For individual runs use python -m agents.member3.learn with --embedding-source none, real, random or handcrafted and a distinct --out. Pass the same output folder to python -m agents.member3.pipeline --out. The none setting retains infrastructure. The three image settings require matching city metadata and exported arrays in --data-dir. Handcrafted now requires the image feature file instead of silently using spatial features. Prior spatial checkpoints should stay separate. Do not pair these image exports with an app map.
 
 ## Proposed rewards pending Member 2 review
 
@@ -37,7 +28,3 @@ Every step reports float components in info['reward_terms']. These measures are 
 | Transit | cost | -0.35 times construction cost, 0.09 plus 0.025 per edge |
 
 BFS creates connected corridors between high-demand cells. Greedy chooses uncovered demand. Shortest ranks uncovered demand per shortest-path edge. No-op consumes one turn. Built routes reduce edge times by 55% in the exported synthetic state. State fields match the reviewed stage34_sim StandInCityState. With that module present use state.stage34() to convert, or construct it from handoff NPZ fields with scalar fields converted to float. No changes are made to other branches.
-
-## Validation record
-
-The reference run uses Python 3.12 CPU, the supplied city_tiles, stub loader and zoning scaffold, and a local settings fixture matching the team's 20 x 20, D=64, C=3, T=64 config. Interface, mask, budget, mock export input, integration and checkpoint continuation tests passed. Isolated PPO exceeded matched random for all 12 (stage, architecture, seed) combinations. Annealing exceeded learned zoning on average. The paired check applies only to the isolated tasks. Real encoder files, Windows execution, the app map and Member 4 runtime were not available for end-to-end testing. No real-city performance claim.

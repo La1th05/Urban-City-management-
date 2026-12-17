@@ -98,13 +98,14 @@ class TestMember3(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             np.savez(root / "city_seed0.npz", water=self.c.water)
-            for source, name in [("random", "random_s0_"), ("real", "")]:
+            for source, name in [
+                ("random", "random_s0_"), ("real", ""), ("handcrafted", "handcrafted_")
+            ]:
                 cfg = Config(embedding_source=source, data_dir=tmp)
                 with self.assertRaises(FileNotFoundError):
                     City(cfg)
                 np.save(root / f"embeddings_{name}city0.npy", self.c.emb + 1)
                 self.assertTrue((City(cfg).emb == 1).all())
-            self.assertTrue(City(Config(embedding_source="handcrafted")).emb.any())
             np.savez(
                 root / "map.npz",
                 water=self.c.water,
