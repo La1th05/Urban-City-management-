@@ -44,8 +44,10 @@ class ClickLabel(QLabel):
 
 
 class PlotsDialog(QDialog):
-    def __init__(self, parent, cells, meters_per_cell):
+    def __init__(self, parent, cells, meters_per_cell, on_done=None, plan_cells=None):
         super().__init__(parent)
+        self.plan_cells = plan_cells  # planning-grid size; None = map_report's default
+        self.on_done = on_done  # called with the output folder after a successful run
         self.setWindowTitle("Generate plots for this map")
         self.resize(980, 720)
         self.cells, self.mpp = cells, meters_per_cell
@@ -62,6 +64,11 @@ class PlotsDialog(QDialog):
         self.quick.setChecked(True)
         self.quick.setToolTip("Untick for the full run used in the report: 3 seeds, 8 PPO updates")
         row.addWidget(self.quick)
+        self.compare = QCheckBox("Compare with synthetic city")
+        self.compare.setChecked(True)
+        self.compare.setToolTip("Also run the synthetic baseline city with the same settings (once, then cached) "
+                                "and plot both on a 0 = random, 100 = best known scale")
+        row.addWidget(self.compare)
         self.start = QPushButton("Generate")
         self.start.setStyleSheet(BUTTON_STYLE)
         self.start.clicked.connect(self.run)
@@ -109,6 +116,10 @@ class PlotsDialog(QDialog):
         args = ["-u", "-m", "map_report", "--grid", str(grid), "--out", str(OUT_ROOT)]
         if self.quick.isChecked():
             args.append("--quick")
+        if not self.compare.isChecked():
+            args.append("--no-compare")
+        if self.plan_cells:
+            args += ["--plan-cells", str(int(self.plan_cells))]
         self.proc = QProcess(self)
         self.proc.setWorkingDirectory(str(PROJECT_ROOT))  # .env and imports resolve from the repo root
         env = QProcessEnvironment.systemEnvironment()
@@ -149,6 +160,11 @@ class PlotsDialog(QDialog):
             return
         self.open_btn.setEnabled(True)
         self.show_gallery()
+        if self.on_done is not None:
+            try:
+                self.on_done(self.out_dir)
+            except Exception as exc:  # the plots are saved; a failing host callback must not hide them
+                self.log.appendPlainText(f"on_done callback failed: {exc}")
 
     def show_gallery(self):
         while self.grid.count():
@@ -172,8 +188,12 @@ class PlotsDialog(QDialog):
         super().closeEvent(event)
 
 
-def add_plots_button(layout, window, get_cells, get_meters_per_cell):
-    """Add a 'Generate Plots' button that opens PlotsDialog for the grid currently on the canvas."""
+def add_plots_button(layout, window, get_cells, get_meters_per_cell, on_done=None, get_plan_cells=None):
+    """Add a 'Generate Plots' button that opens PlotsDialog for the grid currently on the canvas.
+
+    on_done(out_dir: Path) runs in the GUI thread after a successful run, e.g. to load
+    out_dir / "runs" / "handoff_gnn_0.npz" into the main window.
+    get_plan_cells() -> int gives the planning-grid size (e.g. the window's Plan Cells box)."""
     btn = QPushButton("Generate Plots")
     btn.setStyleSheet(BUTTON_STYLE)
     btn.setToolTip("Run zoning, transit, pricing and maintenance on this map and plot the results")
@@ -183,7 +203,8 @@ def add_plots_button(layout, window, get_cells, get_meters_per_cell):
         if not cells:
             QMessageBox.warning(window, "Generate Plots", "Import or paint a map first.")
             return
-        PlotsDialog(window, cells, get_meters_per_cell()).show()
+        plan = get_plan_cells() if get_plan_cells is not None else None
+        PlotsDialog(window, cells, get_meters_per_cell(), on_done, plan).show()
 
     btn.clicked.connect(open_dialog)
     layout.addWidget(btn)

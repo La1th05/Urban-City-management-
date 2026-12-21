@@ -293,3 +293,31 @@ def equity(rows, districts, path):
         ax[2].text(np.mean(v), yi, f" {np.mean(v):.2f}", va="center", fontsize=9, color=INK)
     ax[2].set_title("Hansen accessibility by district\n(PPO pricing, population-weighted)")
     _save(fig, path, note="Districts are the four grid quadrants (NW, NE, SW, SE) used by experiments/equity.py")
+
+
+def zoning_full(ch, zones, plans, path, plan_shape):
+    """Zoning painted onto the imported app grid (same size as the import)."""
+    order = [("anneal+greedy", "Simulated annealing"), ("mlp", "PPO MLP"), ("gnn", "PPO GNN")]
+    app = np.array([matplotlib.colors.to_rgb(APP_COLORS[c]) for c in CHANNELS])
+    zcol = np.array([matplotlib.colors.to_rgb(c) for c in ZONE_COLORS])
+    h, w = ch.shape
+    fig, ax = plt.subplots(1, 4, figsize=(18, 18 * h / w / 4 + 1.9), gridspec_kw=dict(wspace=0.05))
+    fig.subplots_adjust(left=0.005, right=0.995, top=0.78, bottom=0.14)
+    ax[0].imshow(app[ch], interpolation="nearest")
+    ax[0].set_title(f"Imported map ({h} × {w})")
+    _grid_ax(ax[0])
+    for a, (key, label) in zip(ax[1:], order):
+        z = zones[key]
+        rgb = np.where((z >= 0)[..., None], zcol[np.clip(z, 0, 4)], app[ch])
+        a.imshow(rgb, interpolation="nearest")
+        seed = f", seed {plans[key]['seed']}" if key in ("mlp", "gnn") else ""
+        a.set_title(f"{label}{seed}\n{h} × {w}, zoning return {plans[key]['zoning']:.2f}")
+        _grid_ax(a)
+    fig.legend(handles=[Patch(color=c, label=z) for z, c in zip(ZONES, ZONE_COLORS)]
+               + [Patch(color=APP_COLORS[k], label=k.capitalize()) for k in ("street", "water", "outside")],
+               loc="lower center", ncol=8, bbox_to_anchor=(0.5, 0.0))
+    fig.suptitle("Zoning at the imported map's size", x=0.01, ha="left", fontweight="bold", color=INK)
+    H, W = plan_shape
+    _save(fig, path, f"Agents plan on a {H} × {W} grid with the map's aspect ratio (blocks of about "
+                     f"{h / H:.1f} × {w / W:.1f} app cells); each app cell takes its block's zone. "
+                     "Streets, water and out-of-bound cells keep their imported label.")

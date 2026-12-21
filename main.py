@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
-from PySide6.QtCore import QPointF, QProcess, QRectF, Qt
+from PySide6.QtCore import QPointF, QProcess, QProcessEnvironment, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
     QIcon,
@@ -89,6 +89,23 @@ def get_project_grid_schema() -> tuple[int, int, list[str]]:
         return 20, 20, list(DEFAULT_LAND_USE_FALLBACK)
 
 
+DEFAULT_PLAN_CELLS = 400
+
+
+def plan_grid_for(h: int, w: int, cells: int = DEFAULT_PLAN_CELLS) -> tuple[int, int]:
+    """Planning grid (H, W) for an h x w canvas: about `cells` cells with the canvas's aspect
+    ratio (300 x 200 -> 16 x 24), from encoders.map_adapter.plan_grid. The agents plan on it;
+    the plan is painted back onto the canvas at its full size."""
+    try:
+        from encoders.map_adapter import plan_grid
+
+        return plan_grid(h, w, cells)
+    except Exception:
+        cells = max(16, int(cells))
+        W = max(4, min(w, int(round((cells * w / h) ** 0.5))))
+        return max(4, min(h, int(round(W * h / w)))), W
+
+
 def map_land_use_name_to_canvas_label(name: str, idx: int) -> str:
     """Map a simulator LAND_USE class name to one of the canvas palette keys."""
     low = name.strip().lower()
@@ -138,10 +155,24 @@ VOTE_MIN_PCT = 0.5
 STREET_MIN_PCT = 0.2
 VOTE_RATIO = 2
 CROP_MARGIN_CELLS = 10
+BRIDGE_PASSES = 1  # gap-closing passes; more passes fill narrow blocks in dense maps
+
+# Road modes. On a zoomed-out city view (e.g. OpenStreetMap), small white streets run through
+# almost every agent cell, so the street graph links everything and routes can go anywhere.
+# "Main roads only" keeps the coloured roads (yellow / orange / red: primary, trunk, motorway).
+ROAD_MODES = ("Auto", "All streets", "Main roads only")
+MAIN_ROADS_AUTO_PCT = 0.30  # Auto: switch when all streets cover more than this share of land
+MAIN_ROADS_MIN_PCT = 0.03  # ...and main roads still cover at least this share
 
 
 def pixel_label(r: int, g: int, b: int, white_val: int = ROAD_WHITE_VAL) -> Optional[str]:
     """Classify one scan pixel into 'Water' / 'Green' / 'Street' / None."""
+    lab = pixel_label_ex(r, g, b, white_val)
+    return "Street" if lab == "Main" else lab
+
+
+def pixel_label_ex(r: int, g: int, b: int, white_val: int = ROAD_WHITE_VAL) -> Optional[str]:
+    """Like pixel_label, but coloured (main) roads come back as 'Main' and white ones as 'Street'."""
     mx = max(r, g, b)
     mn = min(r, g, b)
     d = mx - mn
@@ -163,7 +194,7 @@ def pixel_label(r: int, g: int, b: int, white_val: int = ROAD_WHITE_VAL) -> Opti
         return "Green"
     warm = h <= ROAD_HUE_MAX or h >= 330
     if warm and s >= SAT_ROAD and v >= ROAD_VAL_MIN:
-        return "Street"
+        return "Main"
     if s <= ROAD_WHITE_SAT and v >= white_val:
         return "Street"
     return None
@@ -204,8 +235,12 @@ def classify_import(
     original: QImage,
     parent: Optional[QWidget] = None,
     _crop: bool = True,
+    road_mode: str = "Auto",
 ) -> tuple[Optional[list[list[str]]], dict[str, Any]]:
-    """Convert a Google Maps screenshot with a closed black loop into (grid, diagnostics)."""
+    """Convert a map screenshot with a closed black loop into (grid, diagnostics).
+
+    road_mode: "All streets", "Main roads only", or "Auto" (main roads only when all
+    streets would cover more than MAIN_ROADS_AUTO_PCT of the land)."""
     k = min(1.0, IMPORT_MAX_SIDE / max(original.width(), original.height()))
     gw = max(1, round(original.width() * k))
     gh = max(1, round(original.height() * k))
@@ -312,6 +347,7 @@ def classify_import(
                     original.copy(x0, y0, x1 - x0, y1 - y0),
                     parent=parent,
                     _crop=False,
+                    road_mode=road_mode,
                 )
 
     seen_l = [[False] * gw for _ in range(gh)]
@@ -352,7 +388,9 @@ def classify_import(
 
     ppc = (dw * dh) / (gw * gh)
     vote_min = max(1, round(ppc * VOTE_MIN_PCT))
-    street_min = max(1, round(ppc * STREET_MIN_PCT))
+    # ceil, not round: with ~7 scan pixels per cell, round() made a single pixel
+    # (an anti-aliased edge or a label halo) enough for a street cell.
+    street_min = max(1, math.ceil(ppc * STREET_MIN_PCT))
 
     land_v = land_brightness(buf, bpr, dw, dh, gw, gh, is_inside)
     white_val = ROAD_WHITE_VAL
@@ -362,6 +400,7 @@ def classify_import(
     votes_w = [[0] * gw for _ in range(gh)]
     votes_g = [[0] * gw for _ in range(gh)]
     votes_s = [[0] * gw for _ in range(gh)]
+    votes_m = [[0] * gw for _ in range(gh)]  # coloured (main) road pixels; also counted in votes_s
     for dy in range(dh):
         base = dy * bpr
         grow = dy * gh // dh
@@ -370,80 +409,99 @@ def classify_import(
             if not is_inside[grow][ccol]:
                 continue
             o = base + dx * 4
-            lab = pixel_label(buf[o + 2], buf[o + 1], buf[o], white_val)
+            lab = pixel_label_ex(buf[o + 2], buf[o + 1], buf[o], white_val)
             if lab == "Water":
                 votes_w[grow][ccol] += 1
             elif lab == "Green":
                 votes_g[grow][ccol] += 1
             elif lab == "Street":
                 votes_s[grow][ccol] += 1
+            elif lab == "Main":
+                votes_s[grow][ccol] += 1
+                votes_m[grow][ccol] += 1
 
-    grid: list[list[str]] = []
-    for r in range(gh):
-        row: list[str] = []
-        for c in range(gw):
-            if not is_inside[r][c]:
-                row.append("Out of bound")
-                continue
-            pairs = sorted(
-                (
-                    ("Water", votes_w[r][c]),
-                    ("Green", votes_g[r][c]),
-                    ("Street", votes_s[r][c]),
-                ),
-                key=lambda t: t[1],
-                reverse=True,
-            )
-            (name1, n1), (_, n2) = pairs[0], pairs[1]
-            if n1 >= vote_min and n1 >= VOTE_RATIO * n2:
-                row.append(name1)
-            elif votes_s[r][c] >= street_min and votes_s[r][c] * VOTE_RATIO >= votes_w[r][c]:
-                row.append("Street")
-            else:
-                row.append("Terrain")
-        grid.append(row)
+    def build_grid(sv: list[list[int]]) -> list[list[str]]:
+        """Label every cell from the votes, with sv as the street votes; then close gaps."""
+        grid: list[list[str]] = []
+        for r in range(gh):
+            row: list[str] = []
+            for c in range(gw):
+                if not is_inside[r][c]:
+                    row.append("Out of bound")
+                    continue
+                pairs = sorted(
+                    (
+                        ("Water", votes_w[r][c]),
+                        ("Green", votes_g[r][c]),
+                        ("Street", sv[r][c]),
+                    ),
+                    key=lambda t: t[1],
+                    reverse=True,
+                )
+                (name1, n1), (_, n2) = pairs[0], pairs[1]
+                if n1 >= vote_min and n1 >= VOTE_RATIO * n2:
+                    row.append(name1)
+                elif sv[r][c] >= street_min and sv[r][c] * VOTE_RATIO >= votes_w[r][c]:
+                    row.append("Street")
+                else:
+                    row.append("Terrain")
+            grid.append(row)
 
-    def st(r0: int, c0: int) -> bool:
-        return 0 <= r0 < gh and 0 <= c0 < gw and grid[r0][c0] == "Street"
+        def st(r0: int, c0: int) -> bool:
+            return 0 <= r0 < gh and 0 <= c0 < gw and grid[r0][c0] == "Street"
 
-    def bridge_fill() -> None:
-        for _ in range(3):
-            promo: list[tuple[int, int]] = []
-            for r in range(gh):
-                for c in range(gw):
-                    if not is_inside[r][c] or grid[r][c] != "Terrain":
-                        continue
-                    if (
-                        (st(r, c - 1) and st(r, c + 1))
-                        or (st(r - 1, c) and st(r + 1, c))
-                        or (st(r - 1, c - 1) and st(r + 1, c + 1))
-                        or (st(r - 1, c + 1) and st(r + 1, c - 1))
-                    ):
-                        promo.append((r, c))
-            if not promo:
-                break
-            for r, c in promo:
-                grid[r][c] = "Street"
+        def bridge_fill() -> None:
+            for _ in range(BRIDGE_PASSES):
+                promo: list[tuple[int, int]] = []
+                for r in range(gh):
+                    for c in range(gw):
+                        if not is_inside[r][c] or grid[r][c] != "Terrain":
+                            continue
+                        if (
+                            (st(r, c - 1) and st(r, c + 1))
+                            or (st(r - 1, c) and st(r + 1, c))
+                            or (st(r - 1, c - 1) and st(r + 1, c + 1))
+                            or (st(r - 1, c + 1) and st(r + 1, c - 1))
+                        ):
+                            promo.append((r, c))
+                if not promo:
+                    break
+                for r, c in promo:
+                    grid[r][c] = "Street"
 
-    bridge_fill()
+        bridge_fill()
 
-    for r in range(gh - 1):
-        for c in range(gw - 1):
-            tl = grid[r][c] == "Street"
-            tr = grid[r][c + 1] == "Street"
-            bl = grid[r + 1][c] == "Street"
-            br = grid[r + 1][c + 1] == "Street"
-            if tl and br and not tr and not bl:
-                if grid[r][c + 1] == "Terrain":
-                    grid[r][c + 1] = "Street"
-                elif grid[r + 1][c] == "Terrain":
-                    grid[r + 1][c] = "Street"
-            elif bl and tr and not tl and not br:
-                if grid[r + 1][c] == "Terrain":
-                    grid[r + 1][c] = "Street"
-                elif grid[r][c + 1] == "Terrain":
-                    grid[r][c + 1] = "Street"
-    bridge_fill()
+        for r in range(gh - 1):
+            for c in range(gw - 1):
+                tl = grid[r][c] == "Street"
+                tr = grid[r][c + 1] == "Street"
+                bl = grid[r + 1][c] == "Street"
+                br = grid[r + 1][c + 1] == "Street"
+                if tl and br and not tr and not bl:
+                    if grid[r][c + 1] == "Terrain":
+                        grid[r][c + 1] = "Street"
+                    elif grid[r + 1][c] == "Terrain":
+                        grid[r + 1][c] = "Street"
+                elif bl and tr and not tl and not br:
+                    if grid[r + 1][c] == "Terrain":
+                        grid[r + 1][c] = "Street"
+                    elif grid[r][c + 1] == "Terrain":
+                        grid[r][c + 1] = "Street"
+        bridge_fill()
+        return grid
+
+    land_n = max(1, len(best))
+    grid_all = build_grid(votes_s)
+    all_pct = sum(row.count("Street") for row in grid_all) / land_n
+    grid_main = build_grid(votes_m)
+    main_pct = sum(row.count("Street") for row in grid_main) / land_n
+    if road_mode == "Main roads only":
+        use_main = True
+    elif road_mode == "All streets":
+        use_main = False
+    else:
+        use_main = all_pct > MAIN_ROADS_AUTO_PCT and main_pct >= MAIN_ROADS_MIN_PCT
+    grid = grid_main if use_main else grid_all
 
     diag = {
         "image": original,
@@ -451,6 +509,10 @@ def classify_import(
         "white_val": white_val,
         "street_cells": sum(row.count("Street") for row in grid),
         "land_cells": len(best),
+        "road_mode": road_mode,
+        "roads_used": "main" if use_main else "all",
+        "all_streets_pct": 100.0 * all_pct,
+        "main_roads_pct": 100.0 * main_pct,
     }
     return grid, diag
 
@@ -500,6 +562,10 @@ class GridCanvas(QWidget):
         self.overlays: dict[str, np.ndarray] = {}
         self.active_overlay: str = "None"
         self.handoff_meta: dict[str, Any] = {}
+        # Planning grid of the loaded handoff when the canvas shows the plan at the imported
+        # map's full size: node ids, street masks and heatmaps are on this (rows, cols) grid.
+        self.plan_shape: Optional[tuple[int, int]] = None
+        self.plan_for: Optional[tuple[int, int]] = None  # canvas size the plan was painted onto
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.ClickFocus)
@@ -576,8 +642,12 @@ class GridCanvas(QWidget):
         street_mask: Optional[np.ndarray] = None,
         overlays: Optional[dict[str, np.ndarray]] = None,
         handoff_meta: Optional[dict[str, Any]] = None,
+        plan_shape: Optional[tuple[int, int]] = None,
     ) -> None:
-        """Adopt a ready-made grid (from image import, JSON, or Member 3 handoff)."""
+        """Adopt a ready-made grid (from image import, JSON, or Member 3 handoff).
+
+        plan_shape: the (rows, cols) grid that transit / street edges and overlays refer to,
+        when it is coarser than cells (a plan painted at the imported map's full size)."""
         if self.cells:
             self.push_undo()
         self.overlay = overlay
@@ -589,9 +659,18 @@ class GridCanvas(QWidget):
         self.street_mask = street_mask
         self.overlays = dict(overlays) if overlays else {}
         self.handoff_meta = dict(handoff_meta) if handoff_meta else {}
+        self.plan_shape = tuple(plan_shape) if plan_shape else None
+        self.plan_for = (self.rows, self.cols) if plan_shape else None
         self.zoom = 1.0
         self.hover_cell = None
         self._changed()
+
+    def _overlay_grid(self, cell: float) -> tuple[int, int, float, float]:
+        """(rows, cols, cell width, cell height) of the grid the overlays are defined on."""
+        if self.plan_shape and self.plan_for == (self.rows, self.cols):
+            gr, gc = self.plan_shape
+            return gr, gc, cell * self.cols / gc, cell * self.rows / gr
+        return self.rows, self.cols, cell, cell
 
     def clear(self) -> None:
         if not self.cells:
@@ -755,90 +834,88 @@ class GridCanvas(QWidget):
         return QColor(r, g, b, 130)
 
     def _draw_overlays(self, p: QPainter, cell: float, ox: float, oy: float) -> None:
+        # Overlays live on the planning grid (gr x gc). That is the canvas grid, or a coarser
+        # grid when a plan is shown at the imported map's full size: then scale positions.
+        gr, gc, cw, chh = self._overlay_grid(cell)
+        unit = min(cw, chh)
+
+        def centre(node: int) -> QPointF:
+            r, c = divmod(node, gc)
+            return QPointF(ox + (c + 0.5) * cw, oy + (r + 0.5) * chh)
+
         # 1. Scalar heatmap overlay (population / demand / asset_condition)
         if self.active_overlay != "None" and self.active_overlay in self.overlays:
             arr = self.overlays[self.active_overlay]
-            if arr.shape == (self.rows, self.cols):
+            if arr.shape == (gr, gc):
                 finite = arr[np.isfinite(arr)]
                 if finite.size > 0:
                     vmin = float(finite.min())
                     vmax = float(finite.max())
                     span = vmax - vmin if vmax > vmin else 1.0
-                    for r in range(self.rows):
-                        for c in range(self.cols):
+                    for r in range(gr):
+                        for c in range(gc):
                             val = float(arr[r, c])
                             if not math.isfinite(val):
                                 continue
                             col = self._overlay_color(self.active_overlay, (val - vmin) / span)
+                            x0, y0 = ox + c * cw, oy + r * chh
                             p.fillRect(
-                                int(ox + c * cell),
-                                int(oy + r * cell),
-                                int(math.ceil(cell)),
-                                int(math.ceil(cell)),
+                                int(x0),
+                                int(y0),
+                                int(math.ceil(x0 + cw)) - int(x0),
+                                int(math.ceil(y0 + chh)) - int(y0),
                                 col,
                             )
 
         # 2. Road graph links from map_adapter (or fallback street_mask)
         if self.show_streets:
-            n_nodes = self.rows * self.cols
+            n_nodes = gr * gc
             if self.street_edges:
                 p.save()
                 p.setRenderHint(QPainter.Antialiasing)
-                road_w = max(1.8, min(5.0, cell * 0.16))
+                road_w = max(1.8, min(5.0, unit * 0.16))
                 p.setPen(QPen(QColor(240, 240, 240, 185), road_w, Qt.SolidLine, Qt.RoundCap))
                 for u, v in self.street_edges:
                     if not (0 <= u < n_nodes and 0 <= v < n_nodes):
                         continue
-                    ur, uc = divmod(u, self.cols)
-                    vr, vc = divmod(v, self.cols)
-                    p.drawLine(
-                        QPointF(ox + (uc + 0.5) * cell, oy + (ur + 0.5) * cell),
-                        QPointF(ox + (vc + 0.5) * cell, oy + (vr + 0.5) * cell),
-                    )
+                    p.drawLine(centre(u), centre(v))
                 p.restore()
-            elif self.street_mask is not None and self.street_mask.shape == (self.rows, self.cols):
+            elif self.street_mask is not None and self.street_mask.shape == (gr, gc):
                 p.save()
                 p.setRenderHint(QPainter.Antialiasing)
-                road_w = max(1.8, min(5.0, cell * 0.16))
+                road_w = max(1.8, min(5.0, unit * 0.16))
                 p.setPen(QPen(QColor(240, 240, 240, 185), road_w, Qt.SolidLine, Qt.RoundCap))
-                for r in range(self.rows):
-                    for c in range(self.cols):
+                for r in range(gr):
+                    for c in range(gc):
                         if not self.street_mask[r, c]:
                             continue
-                        cx = ox + (c + 0.5) * cell
-                        cy = oy + (r + 0.5) * cell
-                        if c + 1 < self.cols and self.street_mask[r, c + 1]:
-                            p.drawLine(QPointF(cx, cy), QPointF(cx + cell, cy))
-                        if r + 1 < self.rows and self.street_mask[r + 1, c]:
-                            p.drawLine(QPointF(cx, cy), QPointF(cx, cy + cell))
+                        a = centre(r * gc + c)
+                        if c + 1 < gc and self.street_mask[r, c + 1]:
+                            p.drawLine(a, centre(r * gc + c + 1))
+                        if r + 1 < gr and self.street_mask[r + 1, c]:
+                            p.drawLine(a, centre((r + 1) * gc + c))
                 p.restore()
 
         # 3. Built Stage 2 transit routes (fast links where edge_time_min *= 0.45)
         if self.show_transit and self.transit_edges:
             p.save()
             p.setRenderHint(QPainter.Antialiasing)
-            line_w = max(2.8, min(6.5, cell * 0.22))
+            line_w = max(2.8, min(6.5, unit * 0.22))
             p.setPen(QPen(QColor(0, 235, 255, 240), line_w, Qt.SolidLine, Qt.RoundCap))
             stations: set[int] = set()
-            n_nodes = self.rows * self.cols
+            n_nodes = gr * gc
             for u, v in self.transit_edges:
                 if not (0 <= u < n_nodes and 0 <= v < n_nodes):
                     continue
-                ur, uc = divmod(u, self.cols)
-                vr, vc = divmod(v, self.cols)
-                p.drawLine(
-                    QPointF(ox + (uc + 0.5) * cell, oy + (ur + 0.5) * cell),
-                    QPointF(ox + (vc + 0.5) * cell, oy + (vr + 0.5) * cell),
-                )
+                p.drawLine(centre(u), centre(v))
                 stations.add(u)
                 stations.add(v)
 
-            rad = max(3.0, min(6.5, cell * 0.20))
+            rad = max(3.0, min(6.5, unit * 0.20))
             p.setPen(QPen(QColor("#0a2a36"), 1.4))
             p.setBrush(QColor("#ffffff"))
             for node in stations:
-                nr, nc = divmod(node, self.cols)
-                p.drawEllipse(QPointF(ox + (nc + 0.5) * cell, oy + (nr + 0.5) * cell), rad, rad)
+                p.drawEllipse(centre(node), rad, rad)
             p.restore()
 
     # ---------- RENDERING ----------
@@ -1281,6 +1358,20 @@ class CityRLWindow(QWidget):
         btn_import = QPushButton("Import Map Screenshot")
         btn_import.clicked.connect(self.import_image)
         imp_lay.addWidget(btn_import)
+        road_row = QHBoxLayout()
+        road_row.addWidget(QLabel("Roads:"))
+        self.combo_roads = QComboBox()
+        self.combo_roads.addItems(list(ROAD_MODES))
+        self.combo_roads.setToolTip(
+            "Auto: main roads only when small white streets would cover more than "
+            f"{MAIN_ROADS_AUTO_PCT:.0%} of the land (zoomed-out city views such as OpenStreetMap).\n"
+            "All streets: every white and coloured road.\n"
+            "Main roads only: coloured roads (yellow / orange / red) only.\n"
+            "Changing this re-imports the last screenshot (Ctrl+Z undoes it)."
+        )
+        self.combo_roads.currentIndexChanged.connect(self._reimport_roads)
+        road_row.addWidget(self.combo_roads, 1)
+        imp_lay.addLayout(road_row)
         self.import_preview = QLabel("No image yet")
         self.import_preview.setAlignment(Qt.AlignCenter)
         self.import_preview.setFixedHeight(95)
@@ -1397,7 +1488,17 @@ class CityRLWindow(QWidget):
         try:
             from map_report.gui import add_plots_button
 
-            if "on_done" in inspect.signature(add_plots_button).parameters:
+            params = inspect.signature(add_plots_button).parameters
+            if "get_plan_cells" in params:
+                add_plots_button(
+                    apply_lay,
+                    self,
+                    lambda: self.canvas.cells,
+                    self.spin_mpp.value,
+                    on_done=self._on_map_report_done,
+                    get_plan_cells=lambda: self.spin_m3_plan_cells.value(),
+                )
+            elif "on_done" in params:
                 add_plots_button(
                     apply_lay,
                     self,
@@ -1478,8 +1579,18 @@ class CityRLWindow(QWidget):
         self.spin_m3_seeds.setRange(1, 10)
         self.spin_m3_seeds.setValue(1)
         form.addRow("City Seed", self.spin_city_seed)
+        self.spin_m3_plan_cells = QSpinBox()
+        self.spin_m3_plan_cells.setRange(100, 2500)
+        self.spin_m3_plan_cells.setSingleStep(100)
+        self.spin_m3_plan_cells.setValue(DEFAULT_PLAN_CELLS)
+        self.spin_m3_plan_cells.setToolTip(
+            "Canvas maps: size of the grid the agents plan on (about this many cells, with the\n"
+            "canvas's aspect ratio). The zoning is painted back onto the canvas at its full size.\n"
+            "More cells = finer zoning blocks but slower training. The synthetic city stays 20 x 20."
+        )
         form.addRow("Epochs", self.spin_m3_epochs)
         form.addRow("Seeds", self.spin_m3_seeds)
+        form.addRow("Plan Cells", self.spin_m3_plan_cells)
         lay.addLayout(form)
 
         btn_run_m3 = QPushButton("Train Zoning + Transit & Pipeline")
@@ -1700,14 +1811,23 @@ class CityRLWindow(QWidget):
             QMessageBox.warning(self, "Import", "Could not load that image.")
             return
         self.import_img = img
+        self.import_path = path
         self.import_preview.setPixmap(
             QPixmap.fromImage(img).scaled(180, 90, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         )
+        self._classify_screenshot(img, path)
+
+    def _reimport_roads(self, _index: int = 0) -> None:
+        """Road mode changed: classify the last screenshot again (undoable)."""
+        if self.import_img is not None and getattr(self, "import_path", None):
+            self._classify_screenshot(self.import_img, self.import_path)
+
+    def _classify_screenshot(self, img: QImage, path: str) -> None:
         QApplication.setOverrideCursor(Qt.WaitCursor)
         self.status_bar.setText("Importing screenshot...")
         QApplication.processEvents()
         try:
-            cells, diag = classify_import(img, parent=self)
+            cells, diag = classify_import(img, parent=self, road_mode=self.combo_roads.currentText())
         finally:
             QApplication.restoreOverrideCursor()
 
@@ -1726,8 +1846,15 @@ class CityRLWindow(QWidget):
         n_st = diag.get("street_cells", 0)
         pct = 100.0 * n_st / max(1, diag.get("land_cells", 1))
         jpeg = path.lower().endswith((".jpg", ".jpeg"))
+        if diag.get("roads_used") == "main":
+            why = "auto: " if diag.get("road_mode") == "Auto" else ""
+            roads = (
+                f"main roads only ({why}all streets would be {diag.get('all_streets_pct', 0):.0f}% of land)"
+            )
+        else:
+            roads = "all streets"
         self.import_info.setText(
-            f"{gw} x {gh} cells, streets {pct:.1f}% of land "
+            f"{gw} x {gh} cells, streets {pct:.1f}% of land, {roads} "
             f"(land v={diag.get('land_v')}, road v>={diag.get('white_val')})"
             + ("\nJPEG: compression adds false street specks; PNG is cleaner." if jpeg else "")
         )
@@ -1737,6 +1864,8 @@ class CityRLWindow(QWidget):
         )
         self._append_log(
             f"[INFO] Imported {Path(path).name} ({gw}x{gh}, streets={pct:.1f}%, "
+            f"roads={diag.get('roads_used')}, all streets={diag.get('all_streets_pct', 0):.1f}%, "
+            f"main roads={diag.get('main_roads_pct', 0):.1f}%, "
             f"road_v>={diag.get('white_val')}). Enabled 'Use Canvas Map (--map-path)'."
         )
         if n_st == 0:
@@ -1791,7 +1920,9 @@ class CityRLWindow(QWidget):
         if not self.canvas.cells:
             QMessageBox.warning(self, "Export NPZ", "Draw or import a city grid first.")
             return
-        target_h, target_w, _ = get_project_grid_schema()
+        target_h, target_w = plan_grid_for(
+            len(self.canvas.cells), len(self.canvas.cells[0]), self.spin_m3_plan_cells.value()
+        )
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Export Adapted Map NPZ",
@@ -2008,6 +2139,16 @@ class CityRLWindow(QWidget):
             meta[f"{key}_min"] = float(np.nanmin(arr))
             meta[f"{key}_max"] = float(np.nanmax(arr))
 
+        # Show the plan at the imported map's own size when its app grid sits next to the
+        # handoff (map_grid.json, written by the Member 3 canvas run and by Generate Plots).
+        full = self._paint_plan_full_size(path, cells, rows, cols)
+        plan_shape: Optional[tuple[int, int]] = None
+        if full is not None:
+            cells = full
+            plan_shape = (rows, cols)
+            meta["plan_grid"] = f"{rows} x {cols}"
+            meta["shown_at"] = f"{len(full)} x {len(full[0])}"
+
         self.canvas.load_grid(
             cells,
             overlay=None,
@@ -2016,13 +2157,48 @@ class CityRLWindow(QWidget):
             street_mask=street_2d,
             overlays=overlays,
             handoff_meta=meta,
+            plan_shape=plan_shape,
         )
-        self.spin_h.setValue(rows)
-        self.spin_w.setValue(cols)
+        self.spin_h.setValue(len(cells))
+        self.spin_w.setValue(len(cells[0]))
+        size = f"{rows}x{cols}" + (f" plan shown at {len(cells)}x{len(cells[0])}" if full else "")
         self._append_log(
-            f"[INFO] Loaded {meta['source_file']} ({rows}x{cols}, "
+            f"[INFO] Loaded {meta['source_file']} ({size}, "
             f"{len(transit_edges)} built transit links / {total_graph_edges} graph edges)"
         )
+
+    def _paint_plan_full_size(
+        self, handoff: Path, plan_cells: list[list[Optional[str]]], rows: int, cols: int
+    ) -> Optional[list[list[Optional[str]]]]:
+        """Plan labels on the rows x cols planning grid -> the imported app grid at full size.
+
+        Each app cell takes its planning block's zone (the same blocks map_adapter.coarsen
+        uses); streets, water and out-of-bound cells, and every cell of a water / outside
+        block, keep their imported label. None when no matching app grid is found."""
+        src = next(
+            (p for p in (handoff.parent / "map_grid.json", handoff.parent.parent / "map_grid.json")
+             if p.exists()),
+            None,
+        )
+        if src is None:
+            return None
+        try:
+            data = json.loads(src.read_text(encoding="utf-8"))
+            fine = data["cells"] if isinstance(data, dict) else data
+            fh, fw = len(fine), len(fine[0])
+        except Exception:
+            return None
+        if (fh, fw) == (rows, cols) or fh < rows or fw < cols:
+            return None
+        rb = (np.arange(fh) * rows) // fh
+        cb = (np.arange(fw) * cols) // fw
+        plan = np.empty((rows, cols), dtype=object)
+        plan[:, :] = [list(r) for r in plan_cells]
+        keep_block = np.isin(plan, ["Water", "Out of bound"])
+        fine_arr = np.empty((fh, fw), dtype=object)
+        fine_arr[:, :] = [list(r) for r in fine]
+        keep = np.isin(fine_arr, ["Street", "Water", "Out of bound"]) | keep_block[rb[:, None], cb[None, :]]
+        return np.where(keep, fine_arr, plan[rb[:, None], cb[None, :]]).tolist()
 
     # ---------- SUBPROCESS QUEUE (NON-BLOCKING PIPELINE RUNNER) ----------
     def _set_jobs_running(self, running: bool, label: str = "") -> None:
@@ -2060,10 +2236,19 @@ class CityRLWindow(QWidget):
                 cb()
             return
 
-        label, args = self.job_queue.pop(0)
+        entry = self.job_queue.pop(0)
+        label, args = entry[0], entry[1]
+        env_extra = entry[2] if len(entry) > 2 and entry[2] else {}
         self.current_job_label = label
         self._set_jobs_running(True, label)
-        self._append_log(f"\n=== [{label}] ===\n$ {sys.executable} {' '.join(args)}")
+        prefix = " ".join(f"{k}={v}" for k, v in env_extra.items())
+        self._append_log(
+            f"\n=== [{label}] ===\n$ {prefix + ' ' if prefix else ''}{sys.executable} {' '.join(args)}"
+        )
+        env = QProcessEnvironment.systemEnvironment()  # reset every job: the QProcess is reused
+        for k, v in env_extra.items():
+            env.insert(k, v)
+        self.proc.setProcessEnvironment(env)
         self.proc.setWorkingDirectory(str(PROJECT_ROOT))
         self.proc.start(sys.executable, ["-u", *args])
 
@@ -2145,7 +2330,8 @@ class CityRLWindow(QWidget):
     def run_member3_pipeline(self) -> None:
         epochs = self.spin_m3_epochs.value()
         seeds = self.spin_m3_seeds.value()
-        jobs: list[tuple[str, list[str]]] = []
+        jobs: list[tuple] = []
+        grid_env: Optional[dict[str, str]] = None  # H / W override for canvas maps
 
         if self.chk_use_canvas_map.isChecked():
             if not self.canvas.cells:
@@ -2155,7 +2341,16 @@ class CityRLWindow(QWidget):
                     "Import or draw a map first, or uncheck 'Use Canvas Map' to use a procedural City Seed.",
                 )
                 return
-            target_h, target_w, _ = get_project_grid_schema()
+            # Plan on a grid with the canvas's own aspect ratio instead of .env's 20 x 20;
+            # learn / pipeline get it through H / W environment variables (they override .env).
+            target_h, target_w = plan_grid_for(
+                len(self.canvas.cells), len(self.canvas.cells[0]), self.spin_m3_plan_cells.value()
+            )
+            grid_env = {"H": str(target_h), "W": str(target_w)}
+            self._append_log(
+                f"[INFO] Canvas {len(self.canvas.cells)} x {len(self.canvas.cells[0])} -> planning grid "
+                f"{target_h} x {target_w}; the zoning is shown back at the canvas size."
+            )
             payload_str = json.dumps(
                 {"meters_per_cell": self.spin_mpp.value(), "cells": self.canvas.cells},
                 separators=(",", ":"),
@@ -2213,6 +2408,7 @@ class CityRLWindow(QWidget):
                         "--seeds",
                         str(seeds),
                     ],
+                    grid_env,
                 )
             )
         else:
@@ -2246,7 +2442,13 @@ class CityRLWindow(QWidget):
                 )
             )
 
-        jobs.append(("Member 3: Export Handoffs", ["-m", "agents.member3.pipeline", "--out", str(out_path)]))
+        jobs.append(
+            (
+                "Member 3: Export Handoffs",
+                ["-m", "agents.member3.pipeline", "--out", str(out_path)],
+                grid_env,
+            )
+        )
 
         def _after() -> None:
             self.refresh_all_outputs(select_dir=out_path)
@@ -2466,6 +2668,10 @@ class CityRLWindow(QWidget):
                 f"Transit Links: {meta.get('transit_edges', 0)} built "
                 f"(of {meta.get('total_graph_edges', 0)} graph edges)",
             ]
+            if meta.get("plan_grid"):
+                h_lines.append(
+                    f"Plan grid: {meta['plan_grid']}, shown at the map's size {meta.get('shown_at', '')}"
+                )
             if meta.get("street_links", 0) > 0 or meta.get("street_cells", 0) > 0:
                 h_lines.append(
                     f"Map Streets: {meta.get('street_cells', 0)} cells / "
