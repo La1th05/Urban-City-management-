@@ -17,7 +17,7 @@ Output : data/map_city.npz with
 
 Run from the project root:
     python -m encoders.map_adapter --labels map_grid.json --grid 0 0 --out data/map_city.npz --plot data/map_city.png
-    (--grid 0 0 picks H, W automatically: about 400 cells with the map's own aspect ratio;
+    (--grid 0 0 picks H, W automatically: about 400 cells (--plan-cells) with the map's own aspect ratio;
      --grid 20 20 forces 20 x 20, which makes cells non-square on a wide map)
 
 Imported maps have no satellite tiles, so they carry NO MAE embeddings: agents use the
@@ -173,6 +173,47 @@ def street_graph(street: np.ndarray) -> np.ndarray:
     return np.stack([np.concatenate([s, d]), np.concatenate([d, s])]).astype(np.int64)
 
 
+def plan_grid(h: int, w: int, cells: int = 400) -> tuple[int, int]:
+    """Planning grid (H, W) for an h x w app grid: about `cells` cells with the map's aspect ratio,
+    so each planning cell covers a square-ish block of app cells (300 x 200 app -> 24 x 16)."""
+    cells = max(16, int(cells))
+    W = max(4, min(w, int(round((cells * w / h) ** 0.5))))
+    H = max(4, min(h, int(round(W * h / w))))  # from the aspect ratio, so blocks stay square
+    return H, W
+
+
+def block_index(h: int, w: int, H: int, W: int) -> tuple[np.ndarray, np.ndarray]:
+    """Row and column of the planning cell each app cell belongs to (the same bins as coarsen)."""
+    return (np.arange(h) * H) // h, (np.arange(w) * W) // w
+
+
+# Zoning id -> app label, for painting a plan back onto the app grid. Mirrors main.py's
+# map_land_use_name_to_canvas_label: industrial -> Building, mixed -> Commercial.
+PLAN_TO_APP_LABEL = ["House", "Commercial", "Building", "Green", "Commercial"]
+KEEP_CHANNELS = (STREET, WATER, OUTSIDE)
+
+
+def paint_plan(ch: np.ndarray, plan: np.ndarray, blocked: np.ndarray) -> np.ndarray:
+    """Plan on the planning grid -> zoning id per app cell [h, w].
+
+    Every app cell takes its block's zone, except streets, water and out-of-bound cells, and
+    every cell of a blocked (water / outside) block: those keep their imported label (-1)."""
+    h, w = ch.shape
+    H, W = plan.shape
+    rb, cb = block_index(h, w, H, W)
+    zone = np.asarray(plan, np.int64)[rb[:, None], cb[None, :]].copy()
+    keep = np.isin(ch, KEEP_CHANNELS) | np.asarray(blocked, bool)[rb[:, None], cb[None, :]]
+    zone[keep | (zone < 0) | (zone > 4)] = -1
+    return zone
+
+
+def painted_cells(cells, plan: np.ndarray, blocked: np.ndarray) -> list[list]:
+    """App grid (label names) with the plan painted in: same size as the imported grid."""
+    zone = paint_plan(names_to_channels(cells), plan, blocked)
+    return [[PLAN_TO_APP_LABEL[z] if z >= 0 else cells[r][c] for c, z in enumerate(row)]
+            for r, row in enumerate(zone.tolist())]
+
+
 def adapt(ch: np.ndarray, fine_cell_m: float, H: int, W: int) -> dict:
     ch = remove_specks(ch)
     frac = coarsen(ch, H, W)
@@ -185,6 +226,7 @@ def adapt(ch: np.ndarray, fine_cell_m: float, H: int, W: int) -> dict:
         "fractions": frac, "land_use": land_use, "water": water, "outside": outside,
         "street": street, "edge_index": edge_index,
         "cell_m": np.float32(fine_cell_m * ch.shape[0] / H),
+        "fine_shape": np.array(ch.shape, dtype=np.int64),
     }
 
 
@@ -233,7 +275,8 @@ def main():
     ap.add_argument("--legend", default="", help=".json {class name: id}, only for .npy input")
     ap.add_argument("--fine-cell-m", type=float, default=0.0, help="metres per app cell (overrides the JSON value)")
     ap.add_argument("--grid", type=int, nargs=2, default=[20, 20], metavar=("H", "W"),
-                    help="coarse grid; 0 0 = automatic (about 400 cells, same aspect ratio)")
+                    help="coarse grid; 0 0 = automatic (--plan-cells cells, same aspect ratio)")
+    ap.add_argument("--plan-cells", type=int, default=400, help="planning cells for --grid 0 0")
     ap.add_argument("--out", default="data/map_city.npz")
     ap.add_argument("--plot", default="")
     args = ap.parse_args()
@@ -245,8 +288,7 @@ def main():
     h, w = ch.shape
     H, W = args.grid
     if H == 0 or W == 0:
-        W = max(1, int(round((400 * w / h) ** 0.5)))
-        H = max(1, int(round(400 / W)))
+        H, W = plan_grid(h, w, args.plan_cells)
     city = adapt(ch, float(fine_m), H, W)
 
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
