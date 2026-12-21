@@ -10,8 +10,9 @@ Output : data/map_city.npz with
          land_use   [H, W]    int64    existing land use: 0 res, 1 commercial, 3 green, 4 mixed, -1 open
          water      [H, W]    bool     cells that are mostly water
          outside    [H, W]    bool     cells that are mostly out of bound
-         street     [H, W]    bool     cells with enough street to carry a road link
-         edge_index [2, E]    int64    4-neighbour links between street cells (road graph, proposed)
+         street     [H, W]    bool     cells a street runs through (has a link, or >= 15% street)
+         edge_index [2, E]    int64    road graph: two 4-neighbour cells are linked when a street
+                                       actually crosses their shared border (width-independent)
          cell_m     float             metres per coarse cell (row direction)
 
 Run from the project root:
@@ -107,7 +108,60 @@ def derive(frac: np.ndarray, street_thr: float = 0.15, zone_thr: float = 0.4):
     return outside, water, land_use, street
 
 
+def remove_specks(ch: np.ndarray, min_cells: int = 0) -> np.ndarray:
+    """Street blobs smaller than min_cells app cells are JPEG / anti-aliasing specks -> terrain.
+
+    Default size: 4 cells, or 1 per 10,000 app cells on bigger grids (9 on a 300 x 300 grid).
+    Real streets are long connected strokes, so they are never this small."""
+    h, w = ch.shape
+    min_cells = min_cells or max(4, (h * w) // 10000)
+    street = ch == STREET
+    seen = np.zeros_like(street)
+    out = ch.copy()
+    for r0, c0 in np.argwhere(street):
+        if seen[r0, c0]:
+            continue
+        comp, stack = [], [(r0, c0)]
+        seen[r0, c0] = True
+        while stack:
+            r, c = stack.pop()
+            comp.append((r, c))
+            for a, b in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)):
+                if 0 <= a < h and 0 <= b < w and street[a, b] and not seen[a, b]:
+                    seen[a, b] = True
+                    stack.append((a, b))
+        if len(comp) < min_cells:
+            rr, cc = zip(*comp)
+            out[list(rr), list(cc)] = TERRAIN
+    return out
+
+
+def street_links(ch: np.ndarray, H: int, W: int, blocked: np.ndarray) -> np.ndarray:
+    """edge_index [2, E] (both directions): coarse cells A and B are linked when some street app
+    cell in A touches a street app cell in B across their shared border. A one-cell-wide road
+    links its cells exactly like a wide one, unlike a share threshold. Links into blocked
+    (water / outside) cells are dropped."""
+    h, w = ch.shape
+    rb = (np.arange(h) * H) // h
+    cb = (np.arange(w) * W) // w
+    s = ch == STREET
+    pairs = set()
+    for c in np.flatnonzero(cb[1:] != cb[:-1]) + 1:          # vertical borders
+        for R in np.unique(rb[np.flatnonzero(s[:, c - 1] & s[:, c])]):
+            pairs.add((R * W + cb[c - 1], R * W + cb[c]))
+    for r in np.flatnonzero(rb[1:] != rb[:-1]) + 1:          # horizontal borders
+        for C in np.unique(cb[np.flatnonzero(s[r - 1, :] & s[r, :])]):
+            pairs.add((rb[r - 1] * W + C, rb[r] * W + C))
+    flat = blocked.ravel()
+    pairs = sorted(p for p in pairs if not flat[p[0]] and not flat[p[1]])
+    if not pairs:
+        return np.zeros((2, 0), dtype=np.int64)
+    a, b = np.array(pairs, dtype=np.int64).T
+    return np.stack([np.concatenate([a, b]), np.concatenate([b, a])])
+
+
 def street_graph(street: np.ndarray) -> np.ndarray:
+    """Old rule, kept for comparison: link 4-neighbouring cells that both pass the share threshold."""
     """edge_index [2, E] between 4-neighbouring street cells, flat index k = i * W + j, both directions."""
     H, W = street.shape
     idx = np.arange(H * W).reshape(H, W)
@@ -120,11 +174,16 @@ def street_graph(street: np.ndarray) -> np.ndarray:
 
 
 def adapt(ch: np.ndarray, fine_cell_m: float, H: int, W: int) -> dict:
+    ch = remove_specks(ch)
     frac = coarsen(ch, H, W)
     outside, water, land_use, street = derive(frac)
+    edge_index = street_links(ch, H, W, outside | water)
+    linked = np.zeros(H * W, dtype=bool)
+    linked[edge_index.ravel()] = True
+    street = street | linked.reshape(H, W)
     return {
         "fractions": frac, "land_use": land_use, "water": water, "outside": outside,
-        "street": street, "edge_index": street_graph(street),
+        "street": street, "edge_index": edge_index,
         "cell_m": np.float32(fine_cell_m * ch.shape[0] / H),
     }
 
