@@ -1,5 +1,6 @@
 """Synthetic proxy simulator and integration boundaries for stages 1 and 2."""
 
+import warnings
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,6 +10,10 @@ import numpy as np
 from common import get_settings
 from encoders.city_tiles import make_land_use_map
 from encoders.stub_embeddings import get_embeddings
+
+# An imported street network smaller than this (cells in its largest connected piece) cannot
+# carry k distinct routes, so transit falls back to the full land grid with a warning.
+MIN_STREET_CELLS = 12
 
 
 @dataclass(frozen=True)
@@ -62,10 +67,13 @@ class City:
             raise ValueError("Check k and budget")
         n = config.city_seed
         street = np.zeros((h, w), bool)
+        street_edges = None
         if config.map_path:
             with np.load(config.map_path) as m:
                 self.water = m["water"].astype(bool) | m["outside"].astype(bool)
                 street = m["street"].astype(bool)
+                if "edge_index" in m.files:
+                    street_edges = m["edge_index"].astype(np.int64)
         else:
             _, self.water = make_land_use_map(h, w, seed=n)
             self.water = self.water.astype(bool)
@@ -78,6 +86,13 @@ class City:
             for a, b in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)):
                 if 0 <= a < h and 0 <= b < w and not self.water[a, b]:
                     self.adj[i].append(a * w + b)
+        # Transit routes and the exported road graph. Synthetic cities (and maps without a street
+        # graph) use the full land grid exactly as before; imported maps use their streets.
+        self.road_adj = self.adj
+        self.on_streets = False
+        self.route_warning = ""
+        if street_edges is not None:
+            self._use_streets(street_edges)
         y, x = np.mgrid[-1 : 1 : complex(h), -1 : 1 : complex(w)]
         radius = np.maximum(abs(x), abs(y))
         self.rule = np.where(radius < 0.3, 1, np.where(radius < 0.79, 0, 3)).ravel()
@@ -138,6 +153,73 @@ class City:
         ).reshape(-1, 5)
         self.suit[self.water.ravel()] = 0
 
+    def _use_streets(self, edges):
+        """Route on the imported streets; connect every other land cell to its nearest street."""
+        n = self.water.size
+        land = ~self.water.ravel()
+        radj = [[] for _ in range(n)]
+        for a, b in edges.T.tolist():
+            if land[a] and land[b] and a != b:
+                if b not in radj[a]:
+                    radj[a].append(b)
+                if a not in radj[b]:
+                    radj[b].append(a)
+        seen, largest = set(), []
+        for s in range(n):
+            if radj[s] and s not in seen:
+                comp, q = [s], deque([s])
+                seen.add(s)
+                while q:
+                    for v in radj[q.popleft()]:
+                        if v not in seen:
+                            seen.add(v)
+                            comp.append(v)
+                            q.append(v)
+                if len(comp) > len(largest):
+                    largest = comp
+        if len(largest) < max(MIN_STREET_CELLS, 2 * self.cfg.k):
+            self.route_warning = (
+                f"Street network too small ({len(largest)} connected street cells, "
+                f"need {max(MIN_STREET_CELLS, 2 * self.cfg.k)}): transit uses the full grid."
+            )
+            warnings.warn(self.route_warning, stacklevel=3)
+            return
+        # Nearest street cell (of the main network) for every land cell, walking over land.
+        nearest = np.full(n, -1, np.int64)
+        dist = np.zeros(n, np.int64)
+        q = deque(sorted(largest))
+        nearest[list(q)] = list(q)
+        while q:
+            u = q.popleft()
+            for v in self.adj[u]:
+                if nearest[v] < 0:
+                    nearest[v], dist[v] = nearest[u], dist[u] + 1
+                    q.append(v)
+        self.road_adj = radj
+        self.street_nodes = np.array(sorted(seen), np.int64)
+        self.nearest_street, self.street_dist = nearest, dist
+        self.on_streets = True
+
+    def _road_links(self):
+        """(edge_index [2, E], minutes per link) for the exported road graph."""
+        if not self.on_streets:
+            edges = (
+                np.array([(i, j) for i in self.ids for j in self.adj[i]], np.int64)
+                .reshape(-1, 2)
+                .T
+            )
+            return edges, np.full(edges.shape[1], 3, "f")
+        pairs = {(i, j): 3.0 for i in range(len(self.road_adj)) for j in self.road_adj[i]}
+        on_street = np.zeros(self.water.size, bool)
+        on_street[self.street_nodes] = True
+        for i in self.ids:  # access link from each off-street cell to its nearest street
+            s = int(self.nearest_street[i])
+            if not on_street[i] and s >= 0:
+                minutes = 3.0 * float(self.street_dist[i])
+                pairs[i, s] = pairs[s, i] = minutes
+        keys = sorted(pairs)
+        return np.array(keys, np.int64).reshape(-1, 2).T, np.array([pairs[k] for k in keys], "f")
+
     def state(self, plan):
         land = np.asarray(plan, dtype=np.int64).copy().reshape(self.water.shape)
         if np.any((land[~self.water] < 0) | (land[~self.water] > 4)):
@@ -150,11 +232,7 @@ class City:
         demand = np.outer(pop, jobs) * np.exp(-dist / 6)
         np.fill_diagonal(demand, 0)
         demand /= max(demand.sum(), 1)
-        edges = (
-            np.array([(i, j) for i in self.ids for j in self.adj[i]], np.int64)
-            .reshape(-1, 2)
-            .T
-        )
+        edges, minutes = self._road_links()
         ones = np.ones(edges.shape[1], "f")
         return CityState(
             land,
@@ -163,7 +241,7 @@ class City:
             jobs,
             demand.astype("f"),
             edges,
-            ones * 3,
+            minutes,
             ones * 0.01,
             0.0,
             0.0,
@@ -177,12 +255,18 @@ class City:
         flow = state.demand + state.demand.T
         for p in np.argsort(-flow.ravel(), kind="stable"):
             i, j = divmod(int(p), len(flow))
-            if i >= j or i in used or j in used or flow[i, j] <= 0:
+            if i >= j or flow[i, j] <= 0:
+                continue
+            if self.on_streets:  # high-demand cells board at their nearest street
+                i, j = int(self.nearest_street[i]), int(self.nearest_street[j])
+                if i < 0 or j < 0 or i == j:
+                    continue
+            if i in used or j in used:
                 continue
             prev, q = {i: None}, deque([i])
             while q and j not in prev:
                 u = q.popleft()
-                for v in self.adj[u]:
+                for v in self.road_adj[u]:
                     if v not in prev:
                         prev[v] = u
                         q.append(v)
